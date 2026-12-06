@@ -1,0 +1,106 @@
+name: Publish Wang Yige portfolio
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - name: Copy the already-public portfolio and verify its media
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path, PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.request import urlopen, Request
+          from urllib.parse import urlsplit, quote
+          from html.parser import HTMLParser
+          from time import sleep
+
+          origin = 'https://wang-yige.yg142764.chatgpt.site'
+          prefix = '/wangyige-portfolio'
+          output = Path('_site')
+
+          class PortfolioLinks(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.paths = set()
+
+              def handle_starttag(self, tag, attrs):
+                  for key, value in attrs:
+                      if not value:
+                          continue
+                      if key == 'srcset':
+                          candidates = [part.strip().split()[0] for part in value.split(',') if part.strip()]
+                      elif key in {'href', 'src', 'poster'}:
+                          candidates = [value]
+                      else:
+                          continue
+                      for path in candidates:
+                          if path.startswith('/') and not path.startswith('//'):
+                              clean = urlsplit(path).path
+                              assert '..' not in PurePosixPath(clean).parts
+                              self.paths.add(clean)
+
+          def copy(path):
+              url = origin + quote(path, safe='/')
+              for attempt in range(3):
+                  try:
+                      with urlopen(Request(url, headers={'User-Agent':'Mozilla/5.0'}), timeout=25) as response:
+                          assert response.url.startswith(origin + '/')
+                          content = response.read()
+                      break
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      sleep(2 ** attempt)
+              target = output / path.lstrip('/')
+              discovered = set()
+              if path.endswith('/'):
+                  target /= 'index.html'
+              if target.suffix == '.html':
+                  document = content.decode('utf-8')
+                  assert 'Wang Yige' in document or '王一格' in document, path
+                  parser = PortfolioLinks()
+                  parser.feed(document)
+                  discovered = parser.paths
+                  document = re.sub(r'((?:href|src|poster)=["\x27])/(?!/)', lambda x: x[1] + prefix + '/', document)
+                  document = re.sub(r'srcset="([^"]*)"', lambda x: 'srcset="' + re.sub(r'(?<![^, ])/(?!/)', prefix + '/', x[1]) + '"', document)
+                  document = document.replace('url=/en/', 'url=' + prefix + '/en/')
+                  content = document.encode('utf-8')
+              if target.suffix == '.mp4':
+                  assert b'ftyp' in content[:64] and len(content) > 1000, path
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(content)
+              return discovered
+
+          pending = {'/', '/zh/', '/en/'}
+          visited = set()
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              while pending:
+                  batch = sorted(pending - visited)
+                  visited.update(batch)
+                  pending = set().union(*pool.map(copy, batch)) - visited
+          pages = len(list(output.rglob('index.html')))
+          videos = len(list(output.rglob('*.mp4')))
+          print(f'Copied {len(visited)} public files, including {pages} pages and {videos} MP4 files')
+          assert pages == 45 and videos == 16, (pages, videos)
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: deployment
